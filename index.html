@@ -1,0 +1,993 @@
+import React, { useState, useEffect } from 'react';
+import { PokemonInstance, PlayerState, PokemonType, StarLevel } from '../types';
+import { POKEMON_DATABASE, SYNERGY_LIST } from '../data/pokemonData';
+import { getPokemonSpriteUrl } from '../utils/pokemonSprites';
+import { XP_TABLE, createPokemonInstance, runEvolutionMerges, calculateSynergies, rollShop } from '../utils/gameLogic';
+import { Coins, Zap, Trophy, Shield, RefreshCw, Layers, Trash2, ArrowUp, Sparkles, User, Sword } from 'lucide-react';
+import CombatView from './CombatView';
+
+interface BoardProps {
+  player: PlayerState;
+  setPlayer: React.Dispatch<React.SetStateAction<PlayerState>>;
+  allPlayers: PlayerState[];
+  phase: string;
+  phaseTimer: number;
+  currentRound: number;
+  onSync: (state: PlayerState) => void;
+  activeOpponent?: PlayerState | null;
+  onFinishCombat?: (damageTaken: number, survivingUnits: number) => void;
+}
+
+export default function Board({
+  player,
+  setPlayer,
+  allPlayers,
+  phase,
+  phaseTimer,
+  currentRound,
+  onSync,
+  activeOpponent = null,
+  onFinishCombat = () => {},
+}: BoardProps) {
+  const [shopPool, setShopPool] = useState<string[]>([]);
+  const [selectedUnit, setSelectedUnit] = useState<{ unit: PokemonInstance; index: number; source: 'board' | 'bench' } | null>(null);
+  const [evolutionNotice, setEvolutionNotice] = useState<string | null>(null);
+
+  const [draggingShopItem, setDraggingShopItem] = useState<{ defId: string; index: number } | null>(null);
+  const [draggingUnit, setDraggingUnit] = useState<{ unit: PokemonInstance; index: number; source: 'board' | 'bench' } | null>(null);
+
+  // Drag and Drop handlers
+  const handleShopDragStart = (e: React.DragEvent, defId: string, idx: number) => {
+    e.dataTransfer.effectAllowed = "move";
+    const data = { type: 'shop', defId, index: idx };
+    e.dataTransfer.setData("application/json", JSON.stringify(data));
+    setDraggingShopItem({ defId, index: idx });
+    setDraggingUnit(null);
+  };
+
+  const handleBenchDragStart = (e: React.DragEvent, unit: PokemonInstance, idx: number) => {
+    e.dataTransfer.effectAllowed = "move";
+    const data = { type: 'unit', unit, index: idx, source: 'bench' };
+    e.dataTransfer.setData("application/json", JSON.stringify(data));
+    setDraggingUnit({ unit, index: idx, source: 'bench' });
+    setDraggingShopItem(null);
+  };
+
+  const handleBoardDragStart = (e: React.DragEvent, unit: PokemonInstance, idx: number) => {
+    e.dataTransfer.effectAllowed = "move";
+    const data = { type: 'unit', unit, index: idx, source: 'board' };
+    e.dataTransfer.setData("application/json", JSON.stringify(data));
+    setDraggingUnit({ unit, index: idx, source: 'board' });
+    setDraggingShopItem(null);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+  };
+
+  const handleDropOnBench = (e: React.DragEvent, idx: number) => {
+    e.preventDefault();
+    try {
+      const dataStr = e.dataTransfer.getData("application/json");
+      if (dataStr) {
+        const data = JSON.parse(dataStr);
+        if (data.type === 'shop') {
+          handleBuyAndPlaceOnBench(data.defId, data.index, idx);
+        } else if (data.type === 'unit') {
+          handleMoveUnitToBench(data, idx);
+        }
+      } else {
+        // Fallback to React state
+        if (draggingShopItem) {
+          handleBuyAndPlaceOnBench(draggingShopItem.defId, draggingShopItem.index, idx);
+        } else if (draggingUnit) {
+          handleMoveUnitToBench(draggingUnit, idx);
+        }
+      }
+    } catch (err) {
+      console.error("Drop on bench error:", err);
+    }
+    setDraggingShopItem(null);
+    setDraggingUnit(null);
+  };
+
+  const handleDropOnBoard = (e: React.DragEvent, colX: number, rowY: number) => {
+    e.preventDefault();
+    try {
+      const dataStr = e.dataTransfer.getData("application/json");
+      if (dataStr) {
+        const data = JSON.parse(dataStr);
+        if (data.type === 'shop') {
+          const emptyIdx = player.bench.indexOf(null);
+          if (emptyIdx !== -1) {
+            handleBuyAndPlaceOnBench(data.defId, data.index, emptyIdx);
+          } else {
+            setEvolutionNotice("⚠️ 대기석(벤치)이 가득 찼습니다!");
+            setTimeout(() => setEvolutionNotice(null), 3000);
+          }
+        } else if (data.type === 'unit') {
+          handleMoveUnitToBoard(data, colX, rowY);
+        }
+      } else {
+        // Fallback to React state
+        if (draggingShopItem) {
+          const emptyIdx = player.bench.indexOf(null);
+          if (emptyIdx !== -1) {
+            handleBuyAndPlaceOnBench(draggingShopItem.defId, draggingShopItem.index, emptyIdx);
+          } else {
+            setEvolutionNotice("⚠️ 대기석(벤치)이 가득 찼습니다!");
+            setTimeout(() => setEvolutionNotice(null), 3000);
+          }
+        } else if (draggingUnit) {
+          handleMoveUnitToBoard(draggingUnit, colX, rowY);
+        }
+      }
+    } catch (err) {
+      console.error("Drop on board error:", err);
+    }
+    setDraggingShopItem(null);
+    setDraggingUnit(null);
+  };
+
+  const handleBuyAndPlaceOnBench = (defId: string, shopIndex: number, targetBenchIdx: number) => {
+    const def = POKEMON_DATABASE[defId];
+    if (!def) return;
+    if (player.gold < def.cost) return;
+
+    setPlayer((prev) => {
+      const updatedBench = [...prev.bench];
+      const rollShiny = Math.random() < 0.10; // 10% Shiny chance
+      const newUnit = createPokemonInstance(defId, 1, rollShiny);
+      
+      let finalIdx = targetBenchIdx;
+      if (updatedBench[finalIdx] !== null) {
+        finalIdx = updatedBench.indexOf(null);
+      }
+      if (finalIdx === -1) return prev; // bench target full
+
+      updatedBench[finalIdx] = newUnit;
+      const nextGold = prev.gold - def.cost;
+
+      // Check for automatic merging & evolution
+      const mergeResults = runEvolutionMerges(prev.board, updatedBench);
+      
+      if (rollShiny) {
+        setEvolutionNotice(`✨ 초희귀 이로치 ${newUnit.name} 탄생! (능력치 +15%) 🌟`);
+        setTimeout(() => setEvolutionNotice(null), 3500);
+      } else if (mergeResults.evolvedName) {
+        setEvolutionNotice(`🎉 ${mergeResults.evolvedName} 진화 획득! 🌟`);
+        setTimeout(() => setEvolutionNotice(null), 3000);
+      }
+
+      // Remove from shop UI
+      setShopPool((prevShop) => {
+        const nextShop = [...prevShop];
+        nextShop[shopIndex] = '';
+        return nextShop;
+      });
+
+      const nextBoardSynergies = calculateSynergies(mergeResults.board);
+
+      const updated = {
+        ...prev,
+        gold: nextGold,
+        bench: mergeResults.bench,
+        board: mergeResults.board,
+        synergies: nextBoardSynergies,
+      };
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  const handleMoveUnitToBench = (dragged: { unit: PokemonInstance; index: number; source: 'board' | 'bench' }, targetBenchIdx: number) => {
+    setPlayer((prev) => {
+      const nextBench = [...prev.bench];
+      let nextBoard = [...prev.board];
+
+      if (dragged.source === 'bench') {
+        const temp = nextBench[targetBenchIdx];
+        nextBench[targetBenchIdx] = dragged.unit;
+        nextBench[dragged.index] = temp;
+      } else {
+        if (phase !== 'PREPARATION') return prev;
+        
+        const existingBenchUnit = nextBench[targetBenchIdx];
+        if (existingBenchUnit) {
+          nextBoard = nextBoard.map((p) => {
+            if (p.id === dragged.unit.id) {
+              return { ...existingBenchUnit, gridX: dragged.unit.gridX, gridY: dragged.unit.gridY };
+            }
+            return p;
+          });
+          nextBench[targetBenchIdx] = dragged.unit;
+        } else {
+          nextBoard = nextBoard.filter((p) => p.id !== dragged.unit.id);
+          nextBench[targetBenchIdx] = dragged.unit;
+        }
+      }
+
+      const nextBoardSynergies = calculateSynergies(nextBoard);
+      const updated = {
+        ...prev,
+        bench: nextBench,
+        board: nextBoard,
+        synergies: nextBoardSynergies,
+      };
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  const handleMoveUnitToBoard = (dragged: { unit: PokemonInstance; index: number; source: 'board' | 'bench' }, gridX: number, gridY: number) => {
+    if (phase !== 'PREPARATION') return;
+
+    setPlayer((prev) => {
+      let nextBoard = [...prev.board];
+      let nextBench = [...prev.bench];
+
+      const existingIdx = nextBoard.findIndex((p) => p.gridX === gridX && p.gridY === gridY);
+      const existingUnit = existingIdx !== -1 ? nextBoard[existingIdx] : null;
+
+      if (dragged.source === 'bench') {
+        if (existingUnit) {
+          nextBench[dragged.index] = existingUnit;
+          nextBoard = nextBoard.filter((p) => p.id !== existingUnit.id);
+        } else {
+          nextBench[dragged.index] = null;
+        }
+
+        const onBoardCount = nextBoard.length;
+        if (onBoardCount < prev.level || existingUnit) {
+          nextBoard.push({
+            ...dragged.unit,
+            gridX,
+            gridY,
+          });
+        } else {
+          nextBench[dragged.index] = dragged.unit;
+          return prev;
+        }
+      } else {
+        nextBoard = nextBoard.map((p) => {
+          if (p.id === dragged.unit.id) {
+            return { ...p, gridX, gridY };
+          }
+          if (existingUnit && p.id === existingUnit.id) {
+            return { ...p, gridX: dragged.unit.gridX, gridY: dragged.unit.gridY };
+          }
+          return p;
+        });
+      }
+
+      const nextBoardSynergies = calculateSynergies(nextBoard);
+      const updated = {
+        ...prev,
+        board: nextBoard,
+        bench: nextBench,
+        synergies: nextBoardSynergies,
+      };
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  // Roll shop on initial mount or when shop is empty
+  useEffect(() => {
+    if (shopPool.length === 0 && player.hp > 0) {
+      setShopPool(rollShop(player.level));
+    }
+  }, []);
+
+  // When round transitions and prep starts, auto refresh shop (if not locked, but keep it auto for simplicity)
+  useEffect(() => {
+    if (phase === 'PREPARATION' && player.hp > 0) {
+      setShopPool(rollShop(player.level));
+      // Reset selected unit
+      setSelectedUnit(null);
+    }
+  }, [currentRound, phase]);
+
+  // Synchronize board status up to host whenever critical stats modify
+  const triggerSync = (updatedPlayer: PlayerState) => {
+    onSync(updatedPlayer);
+  };
+
+  // -------------------------------------------------------------
+  // Buying XP (Cost: 4 Gold -> +4 XP)
+  // -------------------------------------------------------------
+  const handleBuyXp = () => {
+    if (player.gold < 4 || player.level >= 9) return;
+
+    setPlayer((prev) => {
+      const nextXp = prev.xp + 4;
+      let nextLevel = prev.level;
+      let xpNeeded = XP_TABLE[nextLevel] || 999;
+      let finalXp = nextXp;
+
+      if (finalXp >= xpNeeded) {
+        finalXp -= xpNeeded;
+        nextLevel = Math.min(9, nextLevel + 1);
+      }
+
+      const updated = {
+        ...prev,
+        gold: prev.gold - 4,
+        xp: finalXp,
+        level: nextLevel,
+      };
+      
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  // -------------------------------------------------------------
+  // Refresh Shop manually (Cost: 2 Gold)
+  // -------------------------------------------------------------
+  const handleRefreshShop = () => {
+    if (player.gold < 2) return;
+
+    setPlayer((prev) => {
+      const updated = {
+        ...prev,
+        gold: prev.gold - 2,
+      };
+      setShopPool(rollShop(prev.level));
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  // -------------------------------------------------------------
+  // Buying a Unit from Shop
+  // -------------------------------------------------------------
+  const handleBuyPokemon = (defId: string, shopIndex: number) => {
+    const def = POKEMON_DATABASE[defId];
+    if (!def) return;
+
+    if (player.gold < def.cost) return;
+
+    // Find first empty slot on bench
+    const emptyBenchIdx = player.bench.indexOf(null);
+    if (emptyBenchIdx === -1) {
+      // Bench is full
+      return;
+    }
+
+    setPlayer((prev) => {
+      const updatedBench = [...prev.bench];
+      const rollShiny = Math.random() < 0.10; // 10% Shiny chance
+      const newUnit = createPokemonInstance(defId, 1, rollShiny);
+      updatedBench[emptyBenchIdx] = newUnit;
+
+      const nextGold = prev.gold - def.cost;
+
+      // Check for automatic merging & evolution
+      const mergeResults = runEvolutionMerges(prev.board, updatedBench);
+      
+      if (rollShiny) {
+        setEvolutionNotice(`✨ 초희귀 이로치 ${newUnit.name} 탄생! (능력치 +15%) 🌟`);
+        setTimeout(() => setEvolutionNotice(null), 3500);
+      } else if (mergeResults.evolvedName) {
+        setEvolutionNotice(`🎉 ${mergeResults.evolvedName} 진화 획득! 🌟`);
+        setTimeout(() => setEvolutionNotice(null), 3000);
+      }
+
+      // Remove from shop UI
+      setShopPool((prevShop) => {
+        const nextShop = [...prevShop];
+        nextShop[shopIndex] = '';
+        return nextShop;
+      });
+
+      const nextBoardSynergies = calculateSynergies(mergeResults.board);
+
+      const updated = {
+        ...prev,
+        gold: nextGold,
+        bench: mergeResults.bench,
+        board: mergeResults.board,
+        synergies: nextBoardSynergies,
+      };
+
+      triggerSync(updated);
+      return updated;
+    });
+  };
+
+  // -------------------------------------------------------------
+  // Selection Handlers (move, withdraw, deploy, sell)
+  // -------------------------------------------------------------
+  const handleSelectBench = (unit: PokemonInstance | null, idx: number) => {
+    if (!unit) {
+      // If an empty bench tile was clicked and a unit from *somewhere* is chosen, move it there
+      if (selectedUnit) {
+        setPlayer((prev) => {
+          const nextBench = [...prev.bench];
+          const nextBoard = [...prev.board];
+
+          if (selectedUnit.source === 'bench') {
+            // Swap bench to bench
+            const temp = nextBench[idx];
+            nextBench[idx] = selectedUnit.unit;
+            nextBench[selectedUnit.index] = temp;
+          } else {
+            // Withdraw from board to bench - ONLY allowed during preparation
+            if (phase !== 'PREPARATION') return prev;
+            nextBoard.splice(selectedUnit.index, 1);
+            nextBench[idx] = selectedUnit.unit;
+          }
+
+          const nextBoardSynergies = calculateSynergies(nextBoard);
+          const updated = {
+            ...prev,
+            bench: nextBench,
+            board: nextBoard,
+            synergies: nextBoardSynergies,
+          };
+          triggerSync(updated);
+          return updated;
+        });
+        setSelectedUnit(null);
+      }
+      return;
+    }
+
+    // Toggle select
+    if (selectedUnit && selectedUnit.unit.id === unit.id) {
+      setSelectedUnit(null);
+    } else {
+      setSelectedUnit({ unit, index: idx, source: 'bench' });
+    }
+  };
+
+  const handleSelectBoardCoord = (gridX: number, gridY: number) => {
+    if (phase !== 'PREPARATION') return;
+
+    // Check if there's already a unit on this position
+    const existingIdx = player.board.findIndex(p => p.gridX === gridX && p.gridY === gridY);
+    const existingUnit = existingIdx !== -1 ? player.board[existingIdx] : null;
+
+    if (selectedUnit) {
+      // Placing the selected unit to clean Board coordinate
+      setPlayer((prev) => {
+        let nextBoard = [...prev.board];
+        let nextBench = [...prev.bench];
+
+        if (selectedUnit.source === 'bench') {
+          // Remove from bench
+          nextBench[selectedUnit.index] = null;
+
+          if (existingUnit) {
+            // Swap board unit to bench
+            nextBench[selectedUnit.index] = existingUnit;
+            nextBoard = nextBoard.filter(p => p.id !== existingUnit.id);
+          }
+
+          // Limit deployment size by player level
+          const onBoardCount = nextBoard.length;
+          if (onBoardCount < prev.level || existingUnit) {
+            nextBoard.push({
+              ...selectedUnit.unit,
+              gridX,
+              gridY,
+            });
+          } else {
+            // Bench is full
+            return prev;
+          }
+        } else {
+          // Board coordinate to board coordinate move
+          nextBoard = nextBoard.map((p) => {
+            if (p.id === selectedUnit.unit.id) {
+              return { ...p, gridX, gridY };
+            }
+            if (existingUnit && p.id === existingUnit.id) {
+              // swap positions
+              return { ...p, gridX: selectedUnit.unit.gridX, gridY: selectedUnit.unit.gridY };
+            }
+            return p;
+          });
+        }
+
+        const nextBoardSynergies = calculateSynergies(nextBoard);
+        const updated = {
+          ...prev,
+          board: nextBoard,
+          bench: nextBench,
+          synergies: nextBoardSynergies,
+        };
+        triggerSync(updated);
+        return updated;
+      });
+      setSelectedUnit(null);
+    } else if (existingUnit) {
+      // Select the existing board unit
+      setSelectedUnit({ unit: existingUnit, index: existingIdx, source: 'board' });
+    }
+  };
+
+  const handleSellSelected = () => {
+    if (!selectedUnit) return;
+    if (selectedUnit.source !== 'bench' && phase !== 'PREPARATION') return;
+
+    setPlayer((prev) => {
+      let nextBoard = [...prev.board];
+      let nextBench = [...prev.bench];
+
+      if (selectedUnit.source === 'bench') {
+        nextBench[selectedUnit.index] = null;
+      } else {
+        nextBoard.splice(selectedUnit.index, 1);
+      }
+
+      // Add gold according to pokemon cost
+      const goldReturned = selectedUnit.unit.cost;
+
+      const nextBoardSynergies = calculateSynergies(nextBoard);
+      const updated = {
+        ...prev,
+        bench: nextBench,
+        board: nextBoard,
+        gold: prev.gold + goldReturned,
+        synergies: nextBoardSynergies,
+      };
+      
+      triggerSync(updated);
+      setSelectedUnit(null);
+      return updated;
+    });
+  };
+
+  // Clear selections
+  const handleCancelSelection = () => {
+    setSelectedUnit(null);
+  };
+
+  // Helper variables
+  const xpNeeded = XP_TABLE[player.level] || 100;
+  const isMaxLevel = player.level >= 9;
+
+  return (
+    <div id="prep-board-stage" className="flex flex-col xl:flex-row gap-6 p-4">
+      
+      {/* 1. LEFT SIDE: ACTIVE SYNERGY COLUMN */}
+      <div id="prep-synergies-card" className="w-full xl:w-[260px] bg-slate-900 border border-slate-800 rounded-2xl p-5 text-white shadow-xl flex-shrink-0 flex flex-col">
+        <div className="flex items-center gap-2 border-b border-slate-800 pb-3 mb-4">
+          <Layers className="h-4.5 w-4.5 text-red-500 animate-pulse" />
+          <h2 className="text-sm font-bold uppercase tracking-wider font-sans">팀 타입 시너지 (Synergy)</h2>
+        </div>
+
+        <div className="flex-1 space-y-4 max-h-[300px] xl:max-h-none overflow-y-auto pr-1">
+          {Object.keys(player.synergies).length === 0 ? (
+            <p className="text-xs text-slate-500 italic py-6 text-center">활성화된 타입 속성 시너지가 없습니다. 전투 보드 뒤편에 포켓몬들을 배치하십시오.</p>
+          ) : (
+            SYNERGY_LIST.map((syn) => {
+              const currentCount = player.synergies[syn.type] || 0;
+              if (currentCount === 0) return null;
+
+              // Check what threshold has been achieved
+              let activeThresholdIdx = -1;
+              syn.thresholds.forEach((th, idx) => {
+                if (currentCount >= th) {
+                  activeThresholdIdx = idx;
+                }
+              });
+
+              const isAchieved = activeThresholdIdx !== -1;
+
+              return (
+                <div key={syn.type} className={`border border-slate-800/80 rounded-xl p-3 bg-slate-950/40 transition-all ${isAchieved ? 'scale-[1.01]' : 'opacity-60'}`}>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold">
+                      <span>{syn.emoji}</span>
+                      <span className="text-slate-200">{syn.name}</span>
+                    </span>
+                    <span className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-full ${isAchieved ? 'bg-amber-500/20 text-yellow-400 border border-amber-500/35' : 'bg-slate-800 text-slate-400'}`}>
+                      {currentCount} 마리
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    {syn.thresholds.map((th, thIdx) => {
+                      const thAchieved = currentCount >= th;
+                      return (
+                        <p
+                          key={thIdx}
+                          className={`text-[10px] pl-1.5 border-l-2 leading-relaxed ${
+                            thAchieved
+                              ? 'border-yellow-400 text-yellow-100 font-medium'
+                              : 'border-slate-800 text-slate-500'
+                          }`}
+                        >
+                          ({th}) {syn.bonusDesc[thIdx].split(':')[1] || syn.bonusDesc[thIdx]}
+                        </p>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* 2. CENTER SIDE: TACTICAL FIELD BOARD & BENCH */}
+      <div id="prep-board-column" className="flex-1 space-y-6">
+        
+        {/* Evolution Flash Banner banner */}
+        {evolutionNotice && (
+          <div className="p-3 bg-gradient-to-r from-amber-600 to-yellow-500 text-white font-bold text-center text-xs rounded-xl shadow-md flex items-center justify-center gap-2 animate-bounce">
+            <Sparkles className="h-4 w-4 animate-spin text-white" />
+            <span>{evolutionNotice}</span>
+          </div>
+        )}
+
+        {/* Board Display Header with stats */}
+        <div className="flex flex-wrap items-center justify-between gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4.5 shadow-xs">
+          <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-800 px-3 py-1.5 rounded-xl border border-slate-200/50 dark:border-slate-700">
+              <Trophy className="h-4.5 w-4.5 text-yellow-500" />
+              <span className="text-xs text-slate-500">생존 체력:</span>
+              <span className="text-sm font-black text-rose-600">{player.hp} HP</span>
+            </div>
+            
+            <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-950/20 px-3 py-1.5 rounded-xl border border-amber-100/50 dark:border-amber-900/40 text-amber-700">
+              <Coins className="h-4.5 w-4.5 text-amber-500" />
+              <span className="text-xs text-slate-500">배틀 골드:</span>
+              <span className="text-sm font-black text-amber-600">{player.gold} G</span>
+            </div>
+
+            <div className="flex items-center gap-2 bg-blue-50 dark:bg-blue-950/20 px-3 py-1.5 rounded-xl border border-blue-100/50 dark:border-blue-900/40 text-blue-700">
+              <ArrowUp className="h-4.5 w-4.5 text-blue-500" />
+              <span className="text-xs text-slate-500">출전 한도:</span>
+              <span className="text-sm font-black">{player.board.length} / {player.level} 마리</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-400 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-sm">
+              라운드 {currentRound}
+            </span>
+            <span className={`text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-sm ${phase === 'PREPARATION' ? 'bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-300' : 'bg-red-100 text-red-700'}`}>
+              {phase === 'PREPARATION' ? '준비 기간' : '전투 진행 중'} (잔여 {phaseTimer}초)
+            </span>
+          </div>
+        </div>
+
+        {/* TFT 4 Rows Grid (28 tiles total) or Active Combat Simulation Arena */}
+        {phase === 'COMBAT' && activeOpponent ? (
+          <CombatView
+            player={player}
+            opponent={activeOpponent}
+            onFinishCombat={onFinishCombat}
+            isEmbedded={true}
+            allPlayers={allPlayers}
+          />
+        ) : (
+          <div id="tactile-arena-grid" className="bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-5.5 shadow-inner">
+            <div className="text-center text-[10px] font-bold text-slate-400 mb-2 tracking-widest uppercase">
+              전투 배치 그리드 필드
+            </div>
+
+            <div className="grid grid-rows-4 gap-2 mb-2">
+              {[0, 1, 2, 3].map((rowY) => (
+                <div key={rowY} className="grid grid-cols-7 gap-2">
+                  {Array(7).fill(null).map((_, colX) => {
+                    const targetUnit = player.board.find(p => p.gridX === colX && p.gridY === rowY);
+                    const isFriendlyZone = rowY >= 2; // Rows 2 & 3 are placing zones
+
+                    return (
+                      <div
+                        key={colX}
+                        onClick={() => isFriendlyZone && handleSelectBoardCoord(colX, rowY)}
+                        onDragOver={(e) => isFriendlyZone && handleDragOver(e)}
+                        onDrop={(e) => isFriendlyZone && handleDropOnBoard(e, colX, rowY)}
+                        draggable={!!targetUnit && isFriendlyZone && phase === 'PREPARATION'}
+                        onDragStart={(e) => targetUnit && isFriendlyZone && phase === 'PREPARATION' && handleBoardDragStart(e, targetUnit, player.board.indexOf(targetUnit))}
+                        onDragEnd={() => setDraggingUnit(null)}
+                        className={`aspect-square sm:h-14 md:h-16 rounded-xl flex flex-col items-center justify-center transition-all cursor-pointer relative ${
+                          isFriendlyZone
+                            ? selectedUnit && selectedUnit.unit.id === targetUnit?.id
+                              ? 'bg-amber-100 border-2 border-yellow-500 shadow-md ring-2 ring-yellow-400'
+                              : 'bg-white dark:bg-slate-900 border border-slate-200 hover:scale-[1.03] hover:shadow-xs hover:border-slate-300 dark:border-slate-800'
+                            : 'bg-slate-200/50 dark:bg-slate-900/40 border-dashed border-slate-300 dark:border-slate-800 opacity-60 cursor-not-allowed'
+                        }`}
+                      >
+                        {/* Grid Position Coordinates */}
+                        <span className="absolute bottom-1 right-1.5 text-[8px] text-slate-300 font-mono">
+                          {colX},{rowY}
+                        </span>
+
+                        {/* Display Unit inside Tile */}
+                        {targetUnit && (
+                          <div className={`flex flex-col items-center justify-center select-none ${targetUnit.isShiny ? 'relative' : ''}`}>
+                            {targetUnit.isShiny && (
+                              <span className="absolute -top-3.5 text-[8px] animate-pulse font-extrabold text-amber-500 bg-amber-950/80 px-1 rounded-sm border border-amber-400/30 z-10">✨ 이로치</span>
+                            )}
+                            <img
+                              src={getPokemonSpriteUrl(targetUnit.defId, targetUnit.star, targetUnit.isShiny)}
+                              alt={targetUnit.name}
+                              className={`w-10 h-10 object-contain filter drop-shadow-sm select-none ${targetUnit.isShiny ? 'animate-pulse drop-shadow-[0_0_8px_rgba(251,191,36,0.9)]' : ''}`}
+                              style={{ imageRendering: 'pixelated' }}
+                              referrerPolicy="no-referrer"
+                              draggable={false}
+                            />
+                            <span className={`text-[9px] font-sans font-bold truncate max-w-[55px] text-center mt-0.5 scale-90 ${targetUnit.isShiny ? 'text-amber-600 dark:text-amber-400 font-black' : 'text-slate-700 dark:text-slate-300'}`}>
+                              {targetUnit.name.split(' ')[0]}
+                            </span>
+                            <span className="text-[8px] font-mono font-black text-amber-500">
+                              {'★'.repeat(targetUnit.star)}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Display Grid status info */}
+                        {!targetUnit && !isFriendlyZone && (
+                          <span className="text-[9px] text-slate-400 font-mono tracking-tighter scale-90">적 진형</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* TFT Bench (8 horizontal slots for storage) */}
+        <div id="tactile-bench-container" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 shadow-sm">
+          <div className="flex items-center justify-between mb-3.5">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+              <Layers className="h-3.5 w-3.5 text-blue-500" />
+              트레이너 벤치 (Bench - 대기 보관함)
+            </h3>
+            {selectedUnit && phase === 'PREPARATION' && (
+              <div className="flex items-center gap-2">
+                <button
+                  id="sell-selected-btn"
+                  onClick={handleSellSelected}
+                  className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95 transition"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {selectedUnit.unit.cost}G 방출(판매)
+                </button>
+                <button
+                  id="cancel-select-btn"
+                  onClick={handleCancelSelection}
+                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 border dark:border-slate-700 text-slate-600 dark:text-slate-300 rounded-lg text-xs cursor-pointer active:scale-95 transition"
+                >
+                  취소
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-8 gap-2.5">
+            {player.bench.map((unit, idx) => {
+              const isSelected = selectedUnit && selectedUnit.source === 'bench' && selectedUnit.index === idx;
+
+              return (
+                <div
+                  key={idx}
+                  onClick={() => handleSelectBench(unit, idx)}
+                  onDragOver={handleDragOver}
+                  onDrop={(e) => handleDropOnBench(e, idx)}
+                  draggable={!!unit && phase === 'PREPARATION'}
+                  onDragStart={(e) => unit && phase === 'PREPARATION' && handleBenchDragStart(e, unit, idx)}
+                  onDragEnd={() => setDraggingUnit(null)}
+                  className={`aspect-square rounded-2xl flex flex-col items-center justify-center transition-all cursor-pointer relative ${
+                    isSelected
+                      ? 'bg-amber-100 border-2 border-yellow-500 shadow-md ring-2 ring-yellow-400 scale-[1.04]'
+                      : 'bg-slate-50 dark:bg-slate-950/80 border border-slate-200 hover:scale-[1.02] hover:bg-slate-100/50 dark:border-slate-800'
+                  }`}
+                >
+                  <span className="absolute top-1 left-2 text-[9px] text-slate-300 font-mono">B{idx + 1}</span>
+
+                  {unit ? (
+                    <div className={`flex flex-col items-center justify-center select-none ${unit.isShiny ? 'relative' : ''}`}>
+                      {unit.isShiny && (
+                        <span className="absolute -top-3 text-[8px] animate-pulse font-extrabold text-amber-500 bg-amber-950/80 px-1 rounded-sm border border-amber-400/30 z-10">✨ 이로치</span>
+                      )}
+                      <img
+                        src={getPokemonSpriteUrl(unit.defId, unit.star, unit.isShiny)}
+                        alt={unit.name}
+                        className={`w-11 h-11 object-contain filter drop-shadow-xs select-none ${unit.isShiny ? 'animate-pulse drop-shadow-[0_0_8px_rgba(251,191,36,0.9)]' : ''}`}
+                        style={{ imageRendering: 'pixelated' }}
+                        referrerPolicy="no-referrer"
+                        draggable={false}
+                      />
+                      <span className={`text-[9px] font-sans font-bold truncate max-w-[50px] mt-0.5 scale-90 ${unit.isShiny ? 'text-amber-600 dark:text-amber-400 font-extrabold' : 'text-slate-700 dark:text-slate-300'}`}>
+                        {unit.name.split(' ')[0]}
+                      </span>
+                      <span className="text-[8px] font-mono font-bold text-amber-500 leading-none">
+                        {'★'.repeat(unit.star)}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-slate-300">비어있음</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* TFT Shop block (5 cards) to buy units */}
+        <div id="tactile-shop-container" className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-2xl relative text-white">
+          <div className="flex select-none flex-wrap items-center justify-between gap-3 mb-4.5 border-b border-slate-800 pb-3">
+            <h3 className="text-xs font-bold uppercase tracking-widest text-slate-300 flex items-center gap-1.5">
+              <Coins className="h-4 w-4 text-yellow-400" />
+              포켓몬 야생 숍
+            </h3>
+
+            {/* EXP Buying and Refresh buttons */}
+            <div className="flex items-center gap-2">
+              {/* EXP BUY */}
+              <button
+                id="buy-xp-btn"
+                onClick={handleBuyXp}
+                disabled={player.gold < 4 || isMaxLevel}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer ${
+                  player.gold >= 4 && !isMaxLevel
+                    ? 'bg-blue-600 hover:bg-blue-500 text-white border border-blue-500'
+                    : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                }`}
+              >
+                <ArrowUp className="h-3.5 w-3.5 text-blue-300" />
+                레벨업 XP 구매 (4G)
+              </button>
+
+              {/* REFRESH SHOP */}
+              <button
+                id="refresh-shop-btn"
+                onClick={handleRefreshShop}
+                disabled={player.gold < 2}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer ${
+                  player.gold >= 2
+                    ? 'bg-amber-600 hover:bg-amber-500 text-white border border-amber-500/50'
+                    : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                }`}
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-amber-300" />
+                성소 갱신 리롤 (2G)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-5 gap-3">
+            {shopPool.map((defId, idx) => {
+              if (!defId) {
+                return (
+                  <div key={idx} className="aspect-[4/5] bg-slate-950/60 border-dashed border border-slate-800 rounded-2xl flex items-center justify-center text-[10px] text-slate-600 italic">
+                    판매 완료됨
+                  </div>
+                );
+              }
+
+              const def = POKEMON_DATABASE[defId];
+              if (!def) return null;
+
+              const isBuyable = player.gold >= def.cost;
+
+              return (
+                <div
+                  key={idx}
+                  onClick={() => isBuyable && handleBuyPokemon(defId, idx)}
+                  draggable={isBuyable}
+                  onDragStart={(e) => isBuyable && handleShopDragStart(e, defId, idx)}
+                  onDragEnd={() => setDraggingShopItem(null)}
+                  className={`aspect-[4/5] p-3 rounded-2xl border transition-all flex flex-col justify-between select-none relative ${
+                    isBuyable
+                      ? 'bg-slate-800 border-slate-700 hover:scale-[1.03] hover:border-slate-500 hover:shadow-lg cursor-pointer active:cursor-grabbing'
+                      : 'bg-slate-950/40 border-slate-800 opacity-50 cursor-not-allowed'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[9px] bg-slate-950 text-slate-300 font-mono px-1.5 py-0.5 rounded-full font-bold">
+                      COST {def.cost}G
+                    </span>
+                    <span className="text-[9px] text-slate-400">Gen {def.generation}</span>
+                  </div>
+
+                  <div className="flex flex-col items-center justify-center my-1.5">
+                    <img
+                      src={getPokemonSpriteUrl(def.id, 1)}
+                      alt={def.name}
+                      className="w-14 h-14 object-contain filter drop-shadow-md mb-1 select-none"
+                      style={{ imageRendering: 'pixelated' }}
+                      referrerPolicy="no-referrer"
+                      draggable={false}
+                    />
+                    <span className="text-[11px] font-bold text-white text-center leading-tight truncate w-full">
+                      {def.name.split(' ')[0]}
+                    </span>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center gap-1.5 mb-1.5">
+                      <span className="text-[9px] capitalize px-1.5 py-0.5 bg-slate-950 text-yellow-400 font-semibold rounded-sm">
+                        {def.type1}
+                      </span>
+                    </div>
+
+                    <div className="border-t border-slate-700/50 pt-1 flex items-center justify-between">
+                      <span className="text-[9px] text-slate-400 truncate max-w-[70px] uppercase font-semibold font-mono">
+                        {def.specialName}
+                      </span>
+                      <span className="text-[9.5px] font-mono font-black text-yellow-400">
+                        {def.cost} G
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Level progress bar */}
+          <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+            <div className="flex items-center gap-2">
+              <span className="font-bold underline text-blue-400 font-sans">훈련사 레벨 {player.level}</span>
+              <span>• XP {player.xp}/{xpNeeded} ({Math.round((player.xp / xpNeeded) * 100)}%)</span>
+            </div>
+            <div className="w-48 bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
+              <div
+                style={{ width: `${Math.min(100, (player.xp / xpNeeded) * 100)}%` }}
+                className="bg-blue-600 h-full rounded-full animate-pulse"
+              />
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      {/* 3. RIGHT SIDE: MATCH SCOREBOARD sidebar */}
+      <div id="prep-sidebar-scoreboard" className="w-full xl:w-[220px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm flex-shrink-0">
+        <h3 className="text-xs font-bold text-slate-400 mb-4 uppercase tracking-widest flex items-center gap-1">
+          <Shield className="h-4 w-4 text-emerald-500" />
+          포켓몬 순위 전광판
+        </h3>
+
+        <div id="scoreboard-items" className="space-y-2.5">
+          {allPlayers
+            .sort((a, b) => b.hp - a.hp)
+            .map((p, index) => {
+              const isMe = p.id === player.id;
+              const isEliminated = p.hp <= 0;
+
+              return (
+                <div
+                  key={p.id}
+                  className={`flex items-center justify-between p-2.5 rounded-xl border transition ${
+                    isMe
+                      ? 'bg-rose-50/50 border-rose-200 dark:bg-rose-950/20 dark:border-rose-900 shadow-xs'
+                      : isEliminated
+                        ? 'bg-slate-200/40 border-slate-200 dark:bg-slate-900/40 dark:border-slate-800 opacity-40'
+                        : 'bg-white border-slate-150 dark:bg-slate-900 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 overflow-hidden">
+                    <span className="text-[10px] font-mono text-slate-400 font-bold">#{index + 1}</span>
+                    <span className={`text-xs truncate font-semibold ${isMe ? 'text-rose-600' : 'text-slate-700 dark:text-slate-300'}`}>
+                      {p.name}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <Coins className="h-3 w-3 text-amber-500" />
+                    <span className="text-[10px] text-slate-405 font-bold">{p.gold}G</span>
+                    <span className={`text-[11px] font-black font-mono px-1.5 py-0.5 rounded-md ${isEliminated ? 'bg-slate-200 text-slate-500' : 'bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-400'}`}>
+                      {p.hp}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      </div>
+
+    </div>
+  );
+}
